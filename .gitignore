@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+data/
+*.json
+!*.example.json
+proxy.env
+pending_media/

@@ -1,0 +1,64 @@
+# pending-media 补丁说明（图片走浏览器看图）
+
+针对上游桥 [unable-byte/qq-muse-bridge](https://github.com/unable-byte/qq-muse-bridge)
+（commit `63fd267`）的 `qq_gateway.py` 附件处理逻辑。本文是改动点说明，
+不是上游源码复制；照此修改你克隆的桥即可。
+
+## 问题
+
+入站图片附件 URL 在 `multimedia.nt.qq.com.cn`。Muse 云端 shell 出口
+连不上这个域名（代理响应停滞超时、直连 SSL 失败），上游默认的
+shell 下载必然失败且白烧约15秒；但 Muse 实时浏览器能打开该链接。
+
+## 改动点（附件入箱时，逐附件处理）
+
+1. 附件 URL 含 `multimedia.nt.qq.com.cn` 时，**跳过 shell 下载**，
+   直接走 pending 流程，记录里标：
+   - `download_error = "cdn unreachable from shell; pending browser view"`
+   - `download_attempts = 0`
+2. 其他附件照常 shell 下载；下载抛错时也走 pending 流程，
+   `download_error` 保留脱敏后的错误摘要（不含完整 URL）。
+3. pending 流程：把 `{url, filename, mime}` 写入
+   `data/pending_media/<unix时间>_<msg_id后8位>.json`，
+   用 `os.open(..., 0o600)` 创建；inbox 附件记录只加
+   `pending_media` 路径字段。**URL 本身不进 inbox.jsonl、不进日志。**
+4. 无 URL 的附件保持上游行为：`download_error = "no url in attachment"`。
+
+伪代码（插入位置：附件循环内、原下载分支之前）：
+
+```python
+if url and "multimedia.nt.qq.com.cn" in url:
+    entry["download_error"] = "cdn unreachable from shell; pending browser view"
+    entry["download_attempts"] = 0
+    entry["download_failed_at"] = <UTC时间戳>
+    entry["pending_media"] = write_pending(url, filename, entry_mime, msg_id)
+elif url:
+    try:
+        ...上游原下载逻辑...
+    except Exception as e:
+        entry["download_error"] = str(e)[:200]
+        entry["pending_media"] = write_pending(url, filename, entry_mime, msg_id)
+else:
+    entry["download_error"] = "no url in attachment"
+
+def write_pending(url, filename, mime, msg_id):
+    pend_dir = DATA_DIR / "pending_media"; pend_dir.mkdir(parents=True, exist_ok=True)
+    pend = pend_dir / f"{int(time.time())}_{(msg_id or 'x')[-8:]}.json"
+    fd = os.open(pend, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"url": url, "filename": filename, "mime": mime}, f)
+    return str(pend)
+```
+
+## worker 侧配合（Hook 提示词里写死）
+
+- 附件带 `pending_media` 时，读该 600 权限 JSON 里的 URL，
+  用 `browser.browse` 实时浏览器打开并截图看图；
+- 不要用 `browser.open` 文本抓取，不要 curl/requests 试该域名；
+- **看清图片才删 pending 文件**；看不清保留文件并如实回复用户；
+- 临时图片 URL 不进回复、日志和记忆。
+
+## 实测
+
+2026-12-21：QQ 发图 → 网关落 pending → 浏览器打开看清图片内容，
+全程约1到3分钟，在约5分钟被动回复窗口内。
